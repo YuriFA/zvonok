@@ -97,7 +97,7 @@ make deploy-local    # build and start all services on this machine
 
 This starts 5 services: PostgreSQL, migrations, NestJS server, Caddy (with baked-in client assets), and coturn TURN.
 
-Open: `https://localhost` (self-signed) or `https://your-domain.com` (Let's Encrypt).
+Open: `https://localhost` (self-signed) or `https://your-domain.com` (Caddy-managed Let's Encrypt in this standalone setup; the VPS stack behind Traefik uses a Cloudflare Origin Certificate, see the deployment guide).
 
 Run `make help` to see all available targets.
 

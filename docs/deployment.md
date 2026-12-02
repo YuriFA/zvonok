@@ -9,7 +9,7 @@ Internet
    │
    ├─ HTTPS (443) ──▶ Traefik ──▶ Caddy ──┬── Static files (React SPA from /srv/client)
    │                  (gateway)           ├── /auth/*, /users/*, /rooms/* ──▶ NestJS :3000
-   │                  TLS + LE            ├── /socket.io/* ──▶ NestJS :3000 (WebSocket)
+   │                  TLS: CF Origin cert ├── /socket.io/* ──▶ NestJS :3000 (WebSocket)
    │                  (prod only)         └── /* (fallback) ──▶ index.html (SPA routing)
    │
    ├─ UDP/TCP (40000-40499) ──▶ NestJS :3000 (host network mode — mediasoup binds ports directly)
@@ -18,7 +18,7 @@ Internet
      └─ UDP (49152-49252)     relay port range (host network mode)
 ```
 
-In production, a shared **Traefik** gateway (`~/gateway` on the VPS) owns ports 80/443, terminates TLS (Let's Encrypt), and routes by hostname to this stack's Caddy over the shared `web` Docker network. For local/standalone runs Traefik is absent and Caddy manages TLS itself.
+In production the VPS sits behind Cloudflare (proxied DNS), and a shared **Traefik** gateway (`~/gateway` on the VPS) owns ports 80/443, terminates TLS with a **Cloudflare Origin Certificate** configured on the gateway itself, and routes by hostname to this stack's Caddy over the shared `web` Docker network. This stack never names a certificate resolver: its routers opt in to TLS with `tls=true` and nothing more. For local/standalone runs Traefik is absent and Caddy manages TLS itself.
 
 **Five services** run via `docker-compose.yml`; production adds a sixth, the docs site:
 
@@ -46,7 +46,7 @@ Both files define the same five app services (the `docs` site service exists onl
 
 ## Traefik Gateway (Multi-Site Production)
 
-The VPS hosts several independent sites, each in its own repository, each on its own subdomain. A single Traefik container (`~/gateway`) owns host ports 80/443, obtains Let's Encrypt certificates for every domain, and routes by `Host` header to containers on the shared external Docker network `web`. The first-time gateway setup is walked through by `scripts/setup-traefik-gateway.sh`.
+The VPS hosts several independent sites, each in its own repository, each on its own subdomain. A single Traefik container (`~/gateway`) owns host ports 80/443, terminates TLS for every domain with the Cloudflare Origin Certificate installed in its dynamic config (long-lived, valid until 2041 - there is no ACME), and routes by `Host` header to containers on the shared external Docker network `web`. Sites therefore never reference a certificate resolver: a router opts in to TLS with `tls=true` and the certificate is the gateway's. The first-time gateway setup is walked through by `scripts/setup-traefik-gateway.sh`.
 
 Why prod uses `Caddyfile.traefik` instead of the dev `Caddyfile`: with a real domain, the dev config enables automatic HTTPS and redirects every plain-HTTP request to HTTPS. Traefik forwards plain HTTP, so that redirect would loop forever. `Caddyfile.traefik` serves plain HTTP only — no TLS, no redirects; routing rules are shared via `Caddyfile.routes`.
 
@@ -66,7 +66,7 @@ Each new repository deploys independently — no changes to the gateway or to zv
          - "traefik.enable=true"
          - "traefik.http.routers.shop.rule=Host(`shop.example.com`)"
          - "traefik.http.routers.shop.entrypoints=websecure"
-         - "traefik.http.routers.shop.tls.certresolver=le"
+         - "traefik.http.routers.shop.tls=true"
          - "traefik.http.services.shop.loadbalancer.server.port=3001"
        networks: [default, web]
        restart: unless-stopped
@@ -78,9 +78,9 @@ Each new repository deploys independently — no changes to the gateway or to zv
 
 3. **Deploy workflow** — same pattern as zvonok: scp compose to `~/shop` on the VPS, then `docker network create web 2>/dev/null || true && docker compose pull && docker compose up -d`.
 4. **Repo secrets** — `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (+ `GHCR_TOKEN` if images live in GHCR).
-5. **DNS** — A record `shop.example.com → VPS IP`.
+5. **DNS**: `shop.example.com` proxied through Cloudflare to the VPS IP.
 
-The certificate is issued automatically by Traefik on the first request. Router names (`shop`) must be unique across all containers on the gateway.
+No per-site certificate work exists: the gateway serves its Cloudflare Origin Certificate to every TLS router, which is why the record must stay proxied (Origin Certificates are trusted by the Cloudflare edge only). Router names (`shop`) must be unique across all containers on the gateway.
 
 ## Docs Site
 
@@ -102,7 +102,7 @@ Docs rebuilds are independent from the app edge: the docs container is a separat
 
 - Docker Engine 24+ and Docker Compose v2
 - `git` (to clone the repository)
-- A domain name with DNS A record pointing to the server's public IP (for Let's Encrypt HTTPS)
+- A domain name resolving to the server's public IP: proxied through Cloudflare in production (the Origin Certificate is only trusted by Cloudflare), or a plain A record for standalone Caddy (Let's Encrypt)
 
 ### Ports
 
@@ -110,7 +110,7 @@ The following ports must be open on the server firewall:
 
 | Port(s) | Protocol | Service | Purpose |
 |---------|----------|---------|---------|
-| 80 | TCP | Traefik (prod) / Caddy (dev) | HTTP redirect + ACME challenge |
+| 80 | TCP | Traefik (prod) / Caddy (dev) | HTTP to HTTPS redirect; ACME HTTP challenge only in standalone Caddy mode |
 | 443 | TCP + UDP | Traefik (prod) / Caddy (dev) | HTTPS + HTTP/3 |
 | 3478 | UDP + TCP | coturn | STUN/TURN |
 | 5349 | UDP + TCP | coturn | TURNS (TLS) |
@@ -129,19 +129,19 @@ The following ports must be open on the server firewall:
 
 ## Step 1: DNS & Domain Setup
 
-Before deploying, point your domain to the server:
+Before deploying, point your domains at the server. In production they are proxied through Cloudflare (orange cloud); the gateway serves its Origin Certificate for them, so nothing is issued per domain:
 
 ```bash
-# Create a DNS A record:
-#   chat.example.com  →  YOUR_SERVER_PUBLIC_IP
-#   docs.example.com  →  YOUR_SERVER_PUBLIC_IP   (docs site, before the first deploy)
+# In Cloudflare DNS, create proxied A records:
+#   chat.example.com  →  YOUR_SERVER_PUBLIC_IP   (proxied)
+#   docs.example.com  →  YOUR_SERVER_PUBLIC_IP   (proxied; docs site, before the first deploy)
 #
-# Verify propagation:
+# Verify resolution:
 dig +short chat.example.com
-# Should return your server IP
+# Proxied: Cloudflare edge IPs. DNS-only / standalone: your server IP
 ```
 
-The `docs.example.com` record must exist before the first deploy; Traefik obtains its certificate on the first request.
+The `docs.example.com` record must exist before the first deploy so the gateway can route it by `Host` header.
 
 If you don't have a domain yet, you can use `SITE_ADDRESS=localhost` for initial testing (Caddy will use a self-signed certificate).
 
@@ -254,7 +254,7 @@ All variables are set in the root `.env` file. Copy from `.env.production.exampl
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SITE_ADDRESS` | Yes | `localhost` | Domain name for Caddy. Set to your domain (e.g., `chat.example.com`) for automatic Let's Encrypt. Set to `localhost` for self-signed TLS. |
+| `SITE_ADDRESS` | Yes | `localhost` | Domain name. In production it is the gateway's `Host` rule for the `zvonok` router (`docs.${SITE_ADDRESS}` for the docs router) and the coturn realm; TLS is the gateway's Cloudflare Origin Certificate. In standalone mode Caddy uses it to obtain a Let's Encrypt certificate. Set to `localhost` for self-signed TLS. |
 
 ### Server
 
@@ -406,7 +406,7 @@ Room tokens are consumed by the `/sfu` Socket.IO namespace (`sfu:join` with a `t
 
 ### Custom Domain with Automatic HTTPS
 
-**Production:** TLS is handled by the Traefik gateway — make sure the DNS A record points to the server and ports 80/443 are open; the certificate is issued automatically (TLS-ALPN challenge).
+**Production:** TLS is handled by the Traefik gateway with its Cloudflare Origin Certificate - proxy the domain through Cloudflare to the server and keep 443 open. Nothing is issued per domain and no ACME challenge takes place; the stack's routers only set `tls=true`.
 
 **Standalone/dev:** set `SITE_ADDRESS=your-domain.com` in `.env`. Caddy will automatically obtain a Let's Encrypt certificate itself. Make sure:
 
@@ -602,7 +602,7 @@ See [Step 2: Server Firewall](#step-2-server-firewall) for the full `ufw` comman
 
 ### Caddy not getting Let's Encrypt certificate
 
-- **Production:** TLS certificates are managed by the Traefik gateway (`docker logs traefik`), not Caddy — check the gateway first
+- **Production:** TLS is terminated by the Traefik gateway with its Cloudflare Origin Certificate (`docker logs traefik`); Caddy never sees TLS. If the browser reports an untrusted certificate, the DNS record is probably DNS-only instead of proxied through Cloudflare
 - Ensure DNS A record exists and propagated: `dig +short your-domain.com`
 - Port 80 **must** be open for the ACME HTTP-01 challenge (dev/standalone mode)
 - Check Caddy logs: `docker compose logs caddy`
