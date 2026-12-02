@@ -141,7 +141,10 @@ services:
       - "traefik.enable=true"
       - "traefik.http.routers.zvonok.rule=Host(`${SITE_ADDRESS}`)"
       - "traefik.http.routers.zvonok.entrypoints=websecure"
-      - "traefik.http.routers.zvonok.tls.certresolver=le"
+      # TLS is terminated by the gateway with its Cloudflare Origin
+      # Certificate; this router only opts in (tls=true) and must not name a
+      # certresolver.
+      - "traefik.http.routers.zvonok.tls=true"
       - "traefik.http.services.zvonok.loadbalancer.server.port=80"
     depends_on:
       server:
@@ -169,7 +172,8 @@ services:
       - "traefik.enable=true"
       - "traefik.http.routers.zvonok-docs.rule=Host(`docs.${SITE_ADDRESS}`)"
       - "traefik.http.routers.zvonok-docs.entrypoints=websecure"
-      - "traefik.http.routers.zvonok-docs.tls.certresolver=le"
+      # Same TLS contract as the zvonok router above: tls=true only.
+      - "traefik.http.routers.zvonok-docs.tls=true"
       - "traefik.http.services.zvonok-docs.loadbalancer.server.port=80"
     networks:
       - web
